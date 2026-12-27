@@ -1,7 +1,21 @@
-use axum::{routing::get, Json, Router};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
+use server::{
+    analyzer_client::{AnalyzerClient, HttpAnalyzerClient},
+    github::{GitHubClient, RealGitHubClient},
+    store::{JobStore, PostgresStore},
+    webhook::{handle_github_webhook, WebhookState},
+    worker::{process_claimed_job, reconcile_open_prs},
+};
+use sqlx::postgres::PgPoolOptions;
+use std::env;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -19,17 +33,50 @@ enum Command {
         bind: SocketAddr,
     },
     /// Run background review job worker
-    Worker,
+    Worker {
+        #[arg(long, default_value_t = 300)]
+        lease_secs: i64,
+        #[arg(long, default_value_t = 2)]
+        poll_secs: u64,
+    },
     /// Snapshot repository context for evaluation cases
     Snapshot,
 }
 
-fn build_router() -> Router {
-    Router::new().route("/health", get(health))
+fn build_router(webhook_state: WebhookState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/webhooks/github", post(handle_github_webhook))
+        .with_state(webhook_state)
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn connect_store() -> Result<Arc<dyn JobStore>, Box<dyn std::error::Error>> {
+    let db_url = env::var("DATABASE_URL")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&db_url)
+        .await?;
+    Ok(Arc::new(PostgresStore::new(pool)))
+}
+
+fn build_github_client() -> Result<Arc<dyn GitHubClient>, Box<dyn std::error::Error>> {
+    let app_id = env::var("GITHUB_APP_ID")?;
+    let pem_path = env::var("GITHUB_PRIVATE_KEY_PATH")?;
+    let pem_bytes = std::fs::read(pem_path)?;
+    let client = RealGitHubClient::new(app_id, &pem_bytes, None, 30)?;
+    Ok(Arc::new(client))
+}
+
+fn build_analyzer_client() -> Result<Arc<dyn AnalyzerClient>, Box<dyn std::error::Error>> {
+    let url = env::var("ANALYZER_URL").unwrap_or_else(|_| "http://127.0.0.1:8001".to_string());
+    let secret = env::var("ANALYZER_SECRET").unwrap_or_default();
+    let client = HttpAnalyzerClient::new(url, secret, 120)?;
+    Ok(Arc::new(client))
 }
 
 #[tokio::main]
@@ -41,12 +88,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Api { bind } => {
+            let store = connect_store().await?;
+            let webhook_secret = env::var("GITHUB_WEBHOOK_SECRET").unwrap_or_default();
+            let router = build_router(WebhookState {
+                store,
+                webhook_secret,
+            });
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(%bind, "core api listening");
-            axum::serve(listener, build_router()).await?;
+            axum::serve(listener, router).await?;
         }
-        Command::Worker => {
-            tracing::info!("worker subcommand scaffolded (implemented in M3)");
+        Command::Worker {
+            lease_secs,
+            poll_secs,
+        } => {
+            let store = connect_store().await?;
+            let github = build_github_client()?;
+            let analyzer = build_analyzer_client()?;
+
+            match reconcile_open_prs(store.as_ref(), github.as_ref()).await {
+                Ok(n) => tracing::info!(enqueued = n, "startup PR reconciliation complete"),
+                Err(err) => tracing::warn!(error = %err, "startup PR reconciliation failed"),
+            }
+
+            tracing::info!(lease_secs, poll_secs, "worker loop started");
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("worker shutting down");
+                        break;
+                    }
+                    claimed = store.claim_next_job(lease_secs) => {
+                        match claimed {
+                            Ok(Some(job)) => {
+                                tracing::info!(job_id = %job.id, repo = %job.repo_full_name, pr = job.pr_number, "claimed job");
+                                match process_claimed_job(&job, store.clone(), github.clone(), analyzer.clone()).await {
+                                    Ok(status) => tracing::info!(job_id = %job.id, ?status, "job finished"),
+                                    Err(err) => tracing::error!(job_id = %job.id, error = %err, "job processing error"),
+                                }
+                            }
+                            Ok(None) => {
+                                tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "claim_next_job failed");
+                                tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+                            }
+                        }
+                    }
+                }
+            }
         }
         Command::Snapshot => {
             tracing::info!("snapshot subcommand scaffolded (implemented in M4)");
