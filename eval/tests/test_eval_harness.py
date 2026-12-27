@@ -212,7 +212,7 @@ def test_end_to_end_runner_and_fetch_case_bundle(tmp_path: Path) -> None:
     assert len(saved["per_run"]) == 3
 
     table = format_ablation_table([report])
-    assert "| E2 |" in table
+    assert "| E3 |" in table
 
 
 def test_load_cases_handles_empty_dir(tmp_path: Path) -> None:

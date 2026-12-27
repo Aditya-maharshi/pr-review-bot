@@ -22,7 +22,7 @@ from eval.harness.metrics import (
 )
 from eval.harness.models import EvalCase, load_cases
 
-ExperimentID = Literal["E0", "E1", "E2", "E3"]
+ExperimentID = Literal["E0", "E1", "E2", "E3", "E4a", "E4b", "E4c", "E4d", "E4all", "E5"]
 
 EXPERIMENT_FLAGS: dict[ExperimentID, dict[str, bool]] = {
     "E0": {
@@ -53,6 +53,61 @@ EXPERIMENT_FLAGS: dict[ExperimentID, dict[str, bool]] = {
         "enable_scoring": True,
         "enable_context": True,
     },
+    "E4a": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+    "E4b": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+    "E4c": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+    "E4d": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+    "E4all": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+    "E5": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
+    },
+}
+
+EXPERIMENT_REVIEWERS: dict[ExperimentID, list[str] | None] = {
+    "E0": ["general"],
+    "E1": ["general"],
+    "E2": ["general"],
+    "E3": ["general"],
+    "E4a": ["general", "security"],
+    "E4b": ["general", "performance"],
+    "E4c": ["general", "architecture"],
+    "E4d": ["general", "testing"],
+    "E4all": ["general", "security", "performance", "architecture", "testing"],
+    "E5": None,
 }
 
 
@@ -97,8 +152,9 @@ def run_evaluation(
     cases: list[EvalCase],
     *,
     set_name: str,
-    experiment: ExperimentID = "E2",
+    experiment: ExperimentID = "E3",
     runs: int = 3,
+    threshold_override: float | None = None,
     llm: LLMClient | None = None,
     verify_llm: LLMClient | None = None,
     judge: Judge | None = None,
@@ -108,6 +164,7 @@ def run_evaluation(
     review_llm: LLMClient = llm if llm is not None else FakeLLM()
     eval_judge: Judge = judge if judge is not None else FakeJudge()
     flags = EXPERIMENT_FLAGS[experiment]
+    exp_reviewers = EXPERIMENT_REVIEWERS[experiment]
 
     per_run_reports: list[SingleRunReport] = []
     all_prompt_hashes: dict[str, str] = {}
@@ -119,10 +176,16 @@ def run_evaluation(
         total_latency_ms = 0.0
 
         for case in cases:
+            effective_input = case.input.model_copy(deep=True)
+            if exp_reviewers is not None:
+                effective_input.config.reviewers = list(exp_reviewers)
+            if threshold_override is not None:
+                effective_input.config.threshold = threshold_override
+
             start = time.perf_counter()
             try:
                 output = review(
-                    case.input,
+                    effective_input,
                     llm=review_llm,
                     verify_llm=verify_llm,
                     enable_triage=flags["enable_triage"],
@@ -243,14 +306,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", dest="set_name", default="dev", help="Eval set name (e.g. dev)")
     parser.add_argument(
         "--experiment",
-        choices=["E0", "E1", "E2", "E3"],
+        choices=["E0", "E1", "E2", "E3", "E4a", "E4b", "E4c", "E4d", "E4all", "E5"],
         default="E3",
-        help="Pipeline configuration to evaluate (E0, E1, E2, or E3)",
+        help="Pipeline configuration to evaluate",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional threshold override (for E5 tuned threshold)",
     )
     parser.add_argument(
         "--ablation",
         action="store_true",
-        help="Run E0..E3 sequentially and print a Markdown ablation table",
+        help="Run E0..E4d sequentially and print a Markdown ablation table",
     )
     parser.add_argument(
         "--cases-dir",
@@ -293,7 +362,9 @@ def main(argv: list[str] | None = None) -> int:
         judge = LLMJudge(llm=llm)
 
     experiments: list[ExperimentID] = (
-        ["E0", "E1", "E2", "E3"] if args.ablation else [args.experiment]
+        ["E0", "E1", "E2", "E3", "E4a", "E4b", "E4c", "E4d"]
+        if args.ablation
+        else [args.experiment]
     )
     reports: list[EvalReport] = []
     for exp in experiments:
@@ -302,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             set_name=args.set_name,
             experiment=exp,
             runs=args.runs,
+            threshold_override=args.threshold,
             llm=llm,
             judge=judge,
             results_dir=args.results_dir,

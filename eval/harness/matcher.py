@@ -18,15 +18,22 @@ class JudgeRecord(BaseModel):
     reason: str
 
 
+class ScoredFindingOutcome(BaseModel):
+    score: float
+    matched: bool
+
+
 class CaseMatchResult(BaseModel):
     case_id: str
     clean: bool
+    expected_count: int = 0
     matches: list[MatchedPair] = Field(default_factory=list)
     unmatched_finding_indices: list[int] = Field(default_factory=list)
     unmatched_expected_indices: list[int] = Field(default_factory=list)
     judge_records: list[JudgeRecord] = Field(default_factory=list)
     dropped_reasons: dict[str, int] = Field(default_factory=dict)
     posted_count: int = 0
+    scored_outcomes: list[ScoredFindingOutcome] = Field(default_factory=list)
 
 
 def line_ranges_within(
@@ -129,13 +136,23 @@ def match_findings(
     unmatched_finding_indices = [idx for idx in posted_indices if idx not in matched_findings]
     unmatched_expected_indices = [idx for idx in range(len(expected)) if idx not in matched_expected]
 
+    scored_outcomes = [
+        ScoredFindingOutcome(
+            score=findings[idx].score,
+            matched=(idx in matched_findings),
+        )
+        for idx in posted_indices
+    ]
+
     return CaseMatchResult(
         case_id=case_id,
         clean=clean,
+        expected_count=len(expected),
         matches=matches,
         unmatched_finding_indices=unmatched_finding_indices,
         unmatched_expected_indices=unmatched_expected_indices,
         judge_records=judge_records,
         dropped_reasons=dropped_reasons,
         posted_count=len(posted_indices),
+        scored_outcomes=scored_outcomes,
     )
