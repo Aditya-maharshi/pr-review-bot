@@ -1,8 +1,12 @@
 pub mod analyzer_client;
 pub mod api_types;
 pub mod contracts;
+pub mod embed;
 pub mod github;
+pub mod index_store;
+pub mod indexer;
 pub mod posting;
+pub mod retriever;
 pub mod store;
 pub mod webhook;
 pub mod worker;

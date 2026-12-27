@@ -22,7 +22,7 @@ from eval.harness.metrics import (
 )
 from eval.harness.models import EvalCase, load_cases
 
-ExperimentID = Literal["E0", "E1", "E2"]
+ExperimentID = Literal["E0", "E1", "E2", "E3"]
 
 EXPERIMENT_FLAGS: dict[ExperimentID, dict[str, bool]] = {
     "E0": {
@@ -30,18 +30,28 @@ EXPERIMENT_FLAGS: dict[ExperimentID, dict[str, bool]] = {
         "enable_filters": False,
         "enable_verifier": False,
         "enable_scoring": False,
+        "enable_context": False,
     },
     "E1": {
         "enable_triage": True,
         "enable_filters": True,
         "enable_verifier": False,
         "enable_scoring": False,
+        "enable_context": False,
     },
     "E2": {
         "enable_triage": True,
         "enable_filters": True,
         "enable_verifier": True,
         "enable_scoring": True,
+        "enable_context": False,
+    },
+    "E3": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+        "enable_context": True,
     },
 }
 
@@ -119,6 +129,7 @@ def run_evaluation(
                     enable_filters=flags["enable_filters"],
                     enable_verifier=flags["enable_verifier"],
                     enable_scoring=flags["enable_scoring"],
+                    enable_context=flags["enable_context"],
                 )
                 findings = output.findings
                 all_prompt_hashes.update(output.prompt_hashes)
@@ -232,14 +243,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", dest="set_name", default="dev", help="Eval set name (e.g. dev)")
     parser.add_argument(
         "--experiment",
-        choices=["E0", "E1", "E2"],
-        default="E2",
-        help="Pipeline configuration to evaluate (E0, E1, or E2)",
+        choices=["E0", "E1", "E2", "E3"],
+        default="E3",
+        help="Pipeline configuration to evaluate (E0, E1, E2, or E3)",
     )
     parser.add_argument(
         "--ablation",
         action="store_true",
-        help="Run E0, E1, and E2 sequentially and print a Markdown ablation table",
+        help="Run E0..E3 sequentially and print a Markdown ablation table",
     )
     parser.add_argument(
         "--cases-dir",
@@ -281,7 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         llm = OpenAICompatibleLLM.from_env()
         judge = LLMJudge(llm=llm)
 
-    experiments: list[ExperimentID] = ["E0", "E1", "E2"] if args.ablation else [args.experiment]
+    experiments: list[ExperimentID] = (
+        ["E0", "E1", "E2", "E3"] if args.ablation else [args.experiment]
+    )
     reports: list[EvalReport] = []
     for exp in experiments:
         report, out_path = run_evaluation(

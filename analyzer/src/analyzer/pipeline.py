@@ -56,8 +56,10 @@ def fingerprint_finding(category: str, path: str, anchor_text: str) -> str:
 def format_diff_only_prompt(
     review_input: ReviewInput,
     files: list[DiffFile] | None = None,
+    *,
+    include_context: bool = False,
 ) -> str:
-    """Format PR title, body, and diffs inside explicit untrusted-data delimiters."""
+    """Format PR title, body, diffs, and optional repo context inside untrusted-data delimiters."""
     active_files = files if files is not None else review_input.files
     parts = [
         "<pr_data>",
@@ -72,6 +74,17 @@ def format_diff_only_prompt(
     for f in active_files:
         parts.append(f"--- file: {f.path} (status: {f.status}) ---")
         parts.append(f.patch)
+
+    if include_context and review_input.context:
+        parts.append("")
+        parts.append("<repo_context>")
+        for snippet in review_input.context:
+            parts.append(
+                f"--- [{snippet.kind}] {snippet.path}:{snippet.start_line}-{snippet.end_line} ---"
+            )
+            parts.append(snippet.text)
+        parts.append("</repo_context>")
+
     parts.append("</pr_data>")
     return "\n".join(parts)
 
@@ -184,6 +197,7 @@ def review(
     enable_filters: bool = True,
     enable_verifier: bool = True,
     enable_scoring: bool = True,
+    enable_context: bool = True,
 ) -> ReviewOutput:
     """Single entrypoint for production and evaluation review runs."""
     client: LLMClient = llm if llm is not None else FakeLLM()
@@ -210,7 +224,11 @@ def review(
     all_findings: list[Finding] = []
     succeeded = 0
 
-    user_prompt = format_diff_only_prompt(review_input, files=active_files)
+    user_prompt = format_diff_only_prompt(
+        review_input,
+        files=active_files,
+        include_context=enable_context,
+    )
 
     for reviewer_name in reviewers:
         try:

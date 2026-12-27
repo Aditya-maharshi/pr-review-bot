@@ -6,7 +6,10 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use server::{
     analyzer_client::{AnalyzerClient, HttpAnalyzerClient},
+    embed::{EmbedClient, FakeEmbedClient, HttpEmbedClient},
     github::{GitHubClient, RealGitHubClient},
+    index_store::InMemoryIndexStore,
+    retriever::{index_local_repo, snapshot_cases_dir, DEFAULT_TOKEN_BUDGET},
     store::{JobStore, PostgresStore},
     webhook::{handle_github_webhook, WebhookState},
     worker::{process_claimed_job, reconcile_open_prs},
@@ -14,6 +17,7 @@ use server::{
 use sqlx::postgres::PgPoolOptions;
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -39,8 +43,17 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         poll_secs: u64,
     },
-    /// Snapshot repository context for evaluation cases
-    Snapshot,
+    /// Snapshot repository context into eval case input.json files
+    Snapshot {
+        #[arg(long)]
+        repo_dir: PathBuf,
+        #[arg(long)]
+        cases_dir: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_TOKEN_BUDGET)]
+        token_budget: usize,
+        #[arg(long, default_value_t = false)]
+        fake_embed: bool,
+    },
 }
 
 fn build_router(webhook_state: WebhookState) -> Router {
@@ -139,8 +152,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Command::Snapshot => {
-            tracing::info!("snapshot subcommand scaffolded (implemented in M4)");
+        Command::Snapshot {
+            repo_dir,
+            cases_dir,
+            token_budget,
+            fake_embed,
+        } => {
+            let store = InMemoryIndexStore::new();
+            let embedder: Arc<dyn EmbedClient> = if fake_embed {
+                Arc::new(FakeEmbedClient::default())
+            } else {
+                let url = env::var("ANALYZER_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:8001".to_string());
+                let secret = env::var("ANALYZER_SECRET").unwrap_or_default();
+                Arc::new(HttpEmbedClient::new(url, secret, 60)?)
+            };
+            let indexed = index_local_repo(1, &repo_dir, &store, embedder.as_ref()).await?;
+            let updated =
+                snapshot_cases_dir(1, &cases_dir, &store, embedder.as_ref(), token_budget).await?;
+            tracing::info!(indexed, updated, "snapshot complete");
         }
     }
 

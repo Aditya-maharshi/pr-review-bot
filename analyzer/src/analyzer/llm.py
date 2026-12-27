@@ -88,6 +88,46 @@ class OpenAICompatibleLLM:
         )
 
 
+class OpenAICompatibleEmbedder:
+    """Minimal HTTP embedder for OpenAI-compatible /embeddings endpoints."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("LLM_API_KEY must be set to use OpenAICompatibleEmbedder")
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+
+    @classmethod
+    def from_env(cls) -> "OpenAICompatibleEmbedder":
+        api_key = os.environ.get("LLM_API_KEY", "")
+        base_url = os.environ.get("LLM_BASE_URL") or "https://api.openai.com/v1"
+        return cls(api_key=api_key, base_url=base_url)
+
+    def embed(self, texts: Sequence[str], *, model: str) -> list[list[float]]:
+        if not texts:
+            return []
+        url = f"{self._base_url}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {"model": model, "input": list(texts)}
+        with httpx.Client(timeout=self._timeout) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        items = sorted(data.get("data") or [], key=lambda item: int(item.get("index", 0)))
+        return [[float(x) for x in item["embedding"]] for item in items]
+
+
 class FakeLLM:
     """Deterministic in-memory LLM for tests and offline scaffolding."""
 

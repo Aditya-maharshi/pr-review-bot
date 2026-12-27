@@ -1,13 +1,13 @@
 import json
 
-from analyzer.contracts import DiffFile, Finding, ReviewConfig, ReviewInput, Usage
+from analyzer.contracts import ContextSnippet, DiffFile, Finding, ReviewConfig, ReviewInput, Usage
 from analyzer.filters import (
     apply_anchor_and_scope,
     deduplicate_findings,
     triage_files,
 )
 from analyzer.llm import FakeLLM
-from analyzer.pipeline import review
+from analyzer.pipeline import format_diff_only_prompt, review
 from analyzer.scoring import build_calibration_table, confidence_label, score_and_cap
 from analyzer.verifier import format_verifier_prompt, verify_findings
 
@@ -261,3 +261,31 @@ def test_full_e2_pipeline_end_to_end() -> None:
     assert posted[0].verdict == "confirmed"
     assert len(dropped) == 1
     assert dropped[0].drop_reason == "anchor_not_found"
+
+
+def test_e3_context_included_only_when_enabled() -> None:
+    review_input = ReviewInput(
+        case_or_job_id="e3-ctx",
+        repo="org/app",
+        title="Use helper",
+        body="",
+        head_sha="sha2",
+        files=[DiffFile(path="src/http.py", status="modified", patch=SAMPLE_PATCH)],
+        context=[
+            ContextSnippet(
+                path="src/defaults.py",
+                start_line=1,
+                end_line=2,
+                kind="definition",
+                text="DEFAULT_TIMEOUT = 30",
+            )
+        ],
+        config=ReviewConfig(reviewers=["general"]),
+    )
+
+    without_ctx = format_diff_only_prompt(review_input, include_context=False)
+    with_ctx = format_diff_only_prompt(review_input, include_context=True)
+    assert "<repo_context>" not in without_ctx
+    assert "<repo_context>" in with_ctx
+    assert "DEFAULT_TIMEOUT = 30" in with_ctx
+
