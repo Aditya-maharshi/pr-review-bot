@@ -123,3 +123,17 @@ def test_api_embed_and_max_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     # Rejects > 64 texts
     too_many = client.post("/v1/embed", json={"texts": ["x"] * 65})
     assert too_many.status_code == 422
+
+
+def test_default_clients_switch_on_llm_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from analyzer.app import _default_embedder, _default_llm
+    from analyzer.llm import OpenAICompatibleEmbedder, OpenAICompatibleLLM
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    assert isinstance(_default_llm(), FakeLLM)
+    assert isinstance(_default_embedder(), FakeEmbedder)
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-key")
+    assert isinstance(_default_llm(), OpenAICompatibleLLM)
+    assert isinstance(_default_embedder(), OpenAICompatibleEmbedder)
+

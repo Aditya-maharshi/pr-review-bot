@@ -1,12 +1,32 @@
 use crate::analyzer_client::AnalyzerClient;
 use crate::api_types::JobStatus;
 use crate::contracts::{ReviewConfig, ReviewInput, Usage};
+use crate::embed::EmbedClient;
 use crate::github::{GitHubClient, ReviewSubmission};
+use crate::index_store::IndexStore;
 use crate::posting::{build_validated_comments, format_review_summary_body, job_marker};
+use crate::retriever::{build_context, DEFAULT_TOKEN_BUDGET};
 use crate::store::{ClaimedJob, EnqueueOutcome, JobCompletion, JobStore, StoredFindingRecord};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct RetrievalDeps {
+    pub index_store: Arc<dyn IndexStore>,
+    pub embedder: Arc<dyn EmbedClient>,
+    pub token_budget: usize,
+}
+
+impl RetrievalDeps {
+    pub fn new(index_store: Arc<dyn IndexStore>, embedder: Arc<dyn EmbedClient>) -> Self {
+        Self {
+            index_store,
+            embedder,
+            token_budget: DEFAULT_TOKEN_BUDGET,
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct BaseBranchConfig {
@@ -105,6 +125,7 @@ pub async fn process_claimed_job(
     store: Arc<dyn JobStore>,
     github: Arc<dyn GitHubClient>,
     analyzer: Arc<dyn AnalyzerClient>,
+    retrieval: Option<&RetrievalDeps>,
 ) -> Result<JobStatus, String> {
     let empty_usage = Usage::default();
     let empty_hashes = BTreeMap::new();
@@ -220,6 +241,40 @@ pub async fn process_claimed_job(
     };
 
     let config = load_base_branch_config(github.as_ref(), job).await;
+    let context = if let Some(ret) = retrieval {
+        let base_rules = github
+            .get_file_content(
+                job.installation_id,
+                &job.repo_full_name,
+                ".pr-review-rules.md",
+                &job.base_sha,
+            )
+            .await
+            .ok()
+            .flatten();
+        let rules_pair = base_rules
+            .as_deref()
+            .map(|text| (".pr-review-rules.md", text));
+        match build_context(
+            job.repo_id,
+            &files,
+            rules_pair,
+            ret.index_store.as_ref(),
+            ret.embedder.as_ref(),
+            ret.token_budget,
+        )
+        .await
+        {
+            Ok(snippets) => snippets,
+            Err(err) => {
+                tracing::warn!(job_id = %job.id, error = %err, "context retrieval failed; proceeding diff-only");
+                vec![]
+            }
+        }
+    } else {
+        vec![]
+    };
+
     let input = ReviewInput {
         case_or_job_id: job.id.to_string(),
         repo: job.repo_full_name.clone(),
@@ -227,7 +282,7 @@ pub async fn process_claimed_job(
         body: pr_meta.body,
         head_sha: job.head_sha.clone(),
         files: files.clone(),
-        context: vec![],
+        context,
         config,
     };
 
@@ -494,7 +549,7 @@ mod tests {
             prompt_hashes: BTreeMap::new(),
         });
 
-        let status = process_claimed_job(&job2, store.clone(), github.clone(), analyzer.clone())
+        let status = process_claimed_job(&job2, store.clone(), github.clone(), analyzer.clone(), None)
             .await
             .unwrap();
         assert_eq!(status, JobStatus::Posted);
@@ -561,15 +616,33 @@ mod tests {
             prompt_hashes: BTreeMap::new(),
         });
 
-        let status = process_claimed_job(&job, store.clone(), github.clone(), analyzer.clone())
-            .await
-            .unwrap();
+        let index_store = Arc::new(crate::index_store::InMemoryIndexStore::new());
+        let embedder = Arc::new(crate::embed::FakeEmbedClient::new(16));
+        github.insert_file(
+            "acme/web",
+            ".pr-review-rules.md",
+            "sha-base",
+            "Always set non-zero network timeouts.",
+        );
+        let retrieval = RetrievalDeps::new(index_store, embedder);
+
+        let status = process_claimed_job(
+            &job,
+            store.clone(),
+            github.clone(),
+            analyzer.clone(),
+            Some(&retrieval),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, JobStatus::Posted);
 
-        // Base-branch config was passed to analyzer
+        // Base-branch config and base-branch rules context were passed to analyzer
         let calls = analyzer.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].config.max_comments, 4);
+        assert_eq!(calls[0].context.len(), 1);
+        assert_eq!(calls[0].context[0].path, ".pr-review-rules.md");
 
         // Only the valid diff line (10) was posted; line 999 was filtered out
         let posted = github.posted_reviews();

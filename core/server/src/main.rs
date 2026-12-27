@@ -12,11 +12,11 @@ use server::{
     },
     embed::{EmbedClient, FakeEmbedClient, HttpEmbedClient},
     github::{GitHubClient, RealGitHubClient},
-    index_store::InMemoryIndexStore,
+    index_store::{InMemoryIndexStore, PostgresIndexStore},
     retriever::{index_local_repo, snapshot_cases_dir, DEFAULT_TOKEN_BUDGET},
     store::{JobStore, PostgresStore},
     webhook::{handle_github_webhook, WebhookState},
-    worker::{process_claimed_job, reconcile_open_prs},
+    worker::{process_claimed_job, reconcile_open_prs, RetrievalDeps},
 };
 use sqlx::postgres::PgPoolOptions;
 use std::env;
@@ -84,14 +84,14 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-async fn connect_store() -> Result<Arc<dyn JobStore>, Box<dyn std::error::Error>> {
+async fn connect_pool() -> Result<sqlx::PgPool, Box<dyn std::error::Error>> {
     let db_url = env::var("DATABASE_URL")?;
     let pool = PgPoolOptions::new()
         .max_connections(10)
         .acquire_timeout(Duration::from_secs(10))
         .connect(&db_url)
         .await?;
-    Ok(Arc::new(PostgresStore::new(pool)))
+    Ok(pool)
 }
 
 fn build_github_client() -> Result<Arc<dyn GitHubClient>, Box<dyn std::error::Error>> {
@@ -118,7 +118,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Api { bind } => {
-            let store = connect_store().await?;
+            let pool = connect_pool().await?;
+            let store: Arc<dyn JobStore> = Arc::new(PostgresStore::new(pool));
             let webhook_secret = env::var("GITHUB_WEBHOOK_SECRET").unwrap_or_default();
             let admin_token = env::var("ADMIN_TOKEN").unwrap_or_default();
             let eval_results_dir = env::var("EVAL_RESULTS_DIR")
@@ -143,7 +144,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             lease_secs,
             poll_secs,
         } => {
-            let store = connect_store().await?;
+            let pool = connect_pool().await?;
+            let store: Arc<dyn JobStore> = Arc::new(PostgresStore::new(pool.clone()));
+            let index_store = Arc::new(PostgresIndexStore::new(pool));
+            let analyzer_url =
+                env::var("ANALYZER_URL").unwrap_or_else(|_| "http://127.0.0.1:8001".to_string());
+            let analyzer_secret = env::var("ANALYZER_SECRET").unwrap_or_default();
+            let embedder: Arc<dyn EmbedClient> =
+                Arc::new(HttpEmbedClient::new(analyzer_url, analyzer_secret, 60)?);
+            let retrieval = RetrievalDeps::new(index_store, embedder);
             let github = build_github_client()?;
             let analyzer = build_analyzer_client()?;
 
@@ -163,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match claimed {
                             Ok(Some(job)) => {
                                 tracing::info!(job_id = %job.id, repo = %job.repo_full_name, pr = job.pr_number, "claimed job");
-                                match process_claimed_job(&job, store.clone(), github.clone(), analyzer.clone()).await {
+                                match process_claimed_job(&job, store.clone(), github.clone(), analyzer.clone(), Some(&retrieval)).await {
                                     Ok(status) => tracing::info!(job_id = %job.id, ?status, "job finished"),
                                     Err(err) => tracing::error!(job_id = %job.id, error = %err, "job processing error"),
                                 }

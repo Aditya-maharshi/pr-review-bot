@@ -4,7 +4,15 @@ import os
 from fastapi import FastAPI, Header, HTTPException, status
 
 from analyzer.contracts import EmbedRequest, EmbedResponse, ReviewInput, ReviewOutput
-from analyzer.llm import Embedder, FakeEmbedder, FakeLLM, LLMClient, get_embedding_model
+from analyzer.llm import (
+    Embedder,
+    FakeEmbedder,
+    FakeLLM,
+    LLMClient,
+    OpenAICompatibleEmbedder,
+    OpenAICompatibleLLM,
+    get_embedding_model,
+)
 from analyzer.pipeline import AllReviewersFailedError, review
 
 
@@ -19,13 +27,25 @@ def _verify_secret(provided: str | None) -> None:
         )
 
 
+def _default_llm() -> LLMClient:
+    if os.environ.get("LLM_API_KEY", "").strip():
+        return OpenAICompatibleLLM.from_env()
+    return FakeLLM()
+
+
+def _default_embedder() -> Embedder:
+    if os.environ.get("LLM_API_KEY", "").strip():
+        return OpenAICompatibleEmbedder.from_env()
+    return FakeEmbedder()
+
+
 def create_app(
     llm: LLMClient | None = None,
     embedder: Embedder | None = None,
 ) -> FastAPI:
     app = FastAPI(title="PR Review Analyzer", version="0.1.0")
-    llm_client: LLMClient = llm if llm is not None else FakeLLM()
-    embedder_client: Embedder = embedder if embedder is not None else FakeEmbedder()
+    llm_client: LLMClient = llm if llm is not None else _default_llm()
+    embedder_client: Embedder = embedder if embedder is not None else _default_embedder()
 
     @app.get("/health")
     def health() -> dict[str, str]:
