@@ -19,6 +19,20 @@ try {
     Pop-Location
 }
 
+Write-Host "==> Checking Eval harness" -ForegroundColor Cyan
+$prevPythonPath = $env:PYTHONPATH
+$env:PYTHONPATH = (Get-Location).Path
+try {
+    & .\analyzer\.venv\Scripts\ruff.exe check eval\harness eval\tools eval\tests
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & .\analyzer\.venv\Scripts\mypy.exe --strict eval\harness eval\tools eval\tests
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & .\analyzer\.venv\Scripts\pytest.exe eval\tests
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    $env:PYTHONPATH = $prevPythonPath
+}
+
 Write-Host "==> Checking Web frontend" -ForegroundColor Cyan
 Push-Location web
 try {

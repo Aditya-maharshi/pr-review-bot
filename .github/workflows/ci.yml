@@ -20,7 +20,7 @@ jobs:
       - name: Test
         run: cargo test --manifest-path core/Cargo.toml --all-targets
 
-  analyzer:
+  analyzer-and-eval:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,15 +32,25 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Lint
+      - name: Lint analyzer
         working-directory: analyzer
         run: ruff check src tests
-      - name: Typecheck
+      - name: Typecheck analyzer
         working-directory: analyzer
         run: mypy src tests
-      - name: Test
+      - name: Test analyzer
         working-directory: analyzer
         run: pytest
+      - name: Lint eval
+        run: ruff check eval/harness eval/tools eval/tests
+      - name: Typecheck eval
+        env:
+          PYTHONPATH: .
+        run: mypy --strict eval/harness eval/tools eval/tests
+      - name: Test eval
+        env:
+          PYTHONPATH: .
+        run: pytest eval/tests
 
   web:
     runs-on: ubuntu-latest

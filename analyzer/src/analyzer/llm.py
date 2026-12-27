@@ -5,6 +5,7 @@ import os
 from collections.abc import Sequence
 from typing import Protocol
 
+import httpx
 from pydantic import BaseModel
 
 
@@ -34,8 +35,61 @@ def get_embedding_model() -> str:
     return os.environ.get("EMBEDDING_MODEL") or "fake-embed-model"
 
 
+class OpenAICompatibleLLM:
+    """Minimal HTTP LLM client for OpenAI-compatible chat completions endpoints."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        if not api_key:
+            raise ValueError("LLM_API_KEY must be set to use OpenAICompatibleLLM")
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+
+    @classmethod
+    def from_env(cls) -> "OpenAICompatibleLLM":
+        api_key = os.environ.get("LLM_API_KEY", "")
+        base_url = os.environ.get("LLM_BASE_URL") or "https://api.openai.com/v1"
+        return cls(api_key=api_key, base_url=base_url)
+
+    def complete(self, *, system_prompt: str, user_prompt: str, model: str) -> LLMResponse:
+        url = f"{self._base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        with httpx.Client(timeout=self._timeout) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("LLM response contained no choices")
+        text = str(choices[0].get("message", {}).get("content", ""))
+        usage = data.get("usage") or {}
+        return LLMResponse(
+            text=text,
+            input_tokens=int(usage.get("prompt_tokens", 0)),
+            output_tokens=int(usage.get("completion_tokens", 0)),
+        )
+
+
 class FakeLLM:
-    """Deterministic in-memory LLM for tests and offline M0 scaffolding."""
+    """Deterministic in-memory LLM for tests and offline scaffolding."""
 
     def __init__(
         self,

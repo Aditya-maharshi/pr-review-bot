@@ -1,4 +1,16 @@
-from analyzer.contracts import ReviewInput, ReviewOutput, Usage
+import hashlib
+import re
+
+from pydantic import BaseModel, Field, ValidationError
+
+from analyzer.contracts import (
+    Category,
+    Finding,
+    ReviewInput,
+    ReviewOutput,
+    Severity,
+    Usage,
+)
 from analyzer.llm import FakeLLM, LLMClient, get_review_model
 from analyzer.prompts import load_prompt
 
@@ -11,17 +23,161 @@ class AllReviewersFailedError(RuntimeError):
         self.failures = failures
 
 
+class CandidateFinding(BaseModel):
+    category: Category
+    severity: Severity
+    path: str
+    anchor_text: str
+    start_line: int | None = None
+    end_line: int | None = None
+    title: str
+    explanation: str
+    failure_scenario: str
+    suggestion: str | None = None
+    score: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class ReviewerPayload(BaseModel):
+    findings: list[CandidateFinding] = Field(default_factory=list)
+
+
+def fingerprint_finding(category: str, path: str, anchor_text: str) -> str:
+    """Stable fingerprint = hash(category, path, normalized anchor text)."""
+    normalized = re.sub(r"\s+", " ", anchor_text.strip())
+    raw = f"{category}|{path}|{normalized}".encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def format_diff_only_prompt(review_input: ReviewInput) -> str:
+    """Format PR title, body, and diffs inside explicit untrusted-data delimiters."""
+    parts = [
+        "<pr_data>",
+        f"repo: {review_input.repo}",
+        f"head_sha: {review_input.head_sha}",
+        f"title: {review_input.title}",
+        "body:",
+        review_input.body,
+        "",
+        "files:",
+    ]
+    for f in review_input.files:
+        parts.append(f"--- file: {f.path} (status: {f.status}) ---")
+        parts.append(f.patch)
+    parts.append("</pr_data>")
+    return "\n".join(parts)
+
+
+def _strip_json_fences(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+    return stripped
+
+
+def _parse_reviewer_payload(raw_text: str) -> ReviewerPayload:
+    cleaned = _strip_json_fences(raw_text)
+    return ReviewerPayload.model_validate_json(cleaned)
+
+
+def _run_single_reviewer(
+    *,
+    reviewer_name: str,
+    prompt_text: str,
+    user_prompt: str,
+    model: str,
+    client: LLMClient,
+    usage: Usage,
+) -> list[Finding]:
+    """Call reviewer LLM, retrying once on schema error before dropping."""
+    last_error: str | None = None
+    current_user_prompt = user_prompt
+
+    for attempt in range(2):
+        response = client.complete(
+            system_prompt=prompt_text,
+            user_prompt=current_user_prompt,
+            model=model,
+        )
+        usage.calls += 1
+        usage.input_tokens += response.input_tokens
+        usage.output_tokens += response.output_tokens
+
+        try:
+            payload = _parse_reviewer_payload(response.text)
+        except (ValidationError, ValueError) as exc:
+            last_error = str(exc)
+            if attempt == 0:
+                current_user_prompt = (
+                    f"{user_prompt}\n\n"
+                    'Your previous response was not valid JSON matching {"findings": [...]}. '
+                    "Return ONLY valid JSON."
+                )
+                continue
+            return [
+                Finding(
+                    reviewer=reviewer_name,
+                    category="quality",
+                    severity="low",
+                    path="",
+                    anchor_text="",
+                    start_line=None,
+                    end_line=None,
+                    title="Invalid reviewer schema output",
+                    explanation=(
+                        f"Reviewer output failed schema validation after retry: {last_error}"
+                    ),
+                    failure_scenario="Unable to parse structured findings from model response.",
+                    suggestion=None,
+                    verdict=None,
+                    score=0.0,
+                    fingerprint=fingerprint_finding("quality", "", f"schema-error:{reviewer_name}"),
+                    outcome="dropped",
+                    drop_reason="schema",
+                )
+            ]
+
+        return [
+            Finding(
+                reviewer=reviewer_name,
+                category=item.category,
+                severity=item.severity,
+                path=item.path,
+                anchor_text=item.anchor_text,
+                start_line=item.start_line,
+                end_line=item.end_line,
+                title=item.title,
+                explanation=item.explanation,
+                failure_scenario=item.failure_scenario,
+                suggestion=item.suggestion,
+                verdict=None,
+                score=item.score,
+                fingerprint=fingerprint_finding(item.category, item.path, item.anchor_text),
+                outcome="post",
+                drop_reason=None,
+            )
+            for item in payload.findings
+        ]
+
+    return []
+
+
 def review(review_input: ReviewInput, llm: LLMClient | None = None) -> ReviewOutput:
-    """Single entrypoint for production and evaluation review runs."""
+    """Single entrypoint for production and evaluation review runs (E0 baseline)."""
     client: LLMClient = llm if llm is not None else FakeLLM()
     model = get_review_model()
 
     reviewers = review_input.config.reviewers or ["general"]
     usage = Usage()
     prompt_hashes: dict[str, str] = {}
+    all_findings: list[Finding] = []
     succeeded = 0
 
-    user_prompt = review_input.model_dump_json()
+    user_prompt = format_diff_only_prompt(review_input)
 
     for reviewer_name in reviewers:
         try:
@@ -32,25 +188,26 @@ def review(review_input: ReviewInput, llm: LLMClient | None = None) -> ReviewOut
 
         prompt_hashes[reviewer_name] = prompt_hash
         try:
-            response = client.complete(
-                system_prompt=prompt_text,
+            reviewer_findings = _run_single_reviewer(
+                reviewer_name=reviewer_name,
+                prompt_text=prompt_text,
                 user_prompt=user_prompt,
                 model=model,
+                client=client,
+                usage=usage,
             )
         except Exception as exc:
             usage.failures.append(f"{reviewer_name}: {exc}")
             continue
 
-        usage.calls += 1
-        usage.input_tokens += response.input_tokens
-        usage.output_tokens += response.output_tokens
+        all_findings.extend(reviewer_findings)
         succeeded += 1
 
     if succeeded == 0 and usage.failures:
         raise AllReviewersFailedError(usage.failures)
 
     return ReviewOutput(
-        findings=[],
+        findings=all_findings,
         skipped_files=[],
         usage=usage,
         prompt_hashes=prompt_hashes,
