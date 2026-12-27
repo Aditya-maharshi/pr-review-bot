@@ -5,9 +5,11 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from analyzer.llm import FakeLLM, LLMClient, get_review_model, get_verify_model
 from analyzer.pipeline import AllReviewersFailedError, review
+from analyzer.scoring import CalibrationBand, build_calibration_table
 from pydantic import BaseModel, Field
 
 from eval.harness.judge import FakeJudge, Judge, LLMJudge, get_judge_model
@@ -20,6 +22,29 @@ from eval.harness.metrics import (
 )
 from eval.harness.models import EvalCase, load_cases
 
+ExperimentID = Literal["E0", "E1", "E2"]
+
+EXPERIMENT_FLAGS: dict[ExperimentID, dict[str, bool]] = {
+    "E0": {
+        "enable_triage": False,
+        "enable_filters": False,
+        "enable_verifier": False,
+        "enable_scoring": False,
+    },
+    "E1": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": False,
+        "enable_scoring": False,
+    },
+    "E2": {
+        "enable_triage": True,
+        "enable_filters": True,
+        "enable_verifier": True,
+        "enable_scoring": True,
+    },
+}
+
 
 class SingleRunReport(BaseModel):
     run_index: int
@@ -31,10 +56,12 @@ class EvalReport(BaseModel):
     timestamp: str
     git_commit: str
     set_name: str
+    experiment: ExperimentID = "E2"
     runs_requested: int
     models: dict[str, str]
     prompt_hashes: dict[str, str]
     summary: AggregatedMetrics
+    calibration: list[CalibrationBand] = Field(default_factory=list)
     per_run: list[SingleRunReport]
 
 
@@ -60,17 +87,21 @@ def run_evaluation(
     cases: list[EvalCase],
     *,
     set_name: str,
+    experiment: ExperimentID = "E2",
     runs: int = 3,
     llm: LLMClient | None = None,
+    verify_llm: LLMClient | None = None,
     judge: Judge | None = None,
     results_dir: Path | None = None,
 ) -> tuple[EvalReport, Path | None]:
-    """Run `review()` across all cases `runs` times and compute metrics + ranges."""
+    """Run `review()` across all cases `runs` times and compute metrics, ranges, and calibration."""
     review_llm: LLMClient = llm if llm is not None else FakeLLM()
     eval_judge: Judge = judge if judge is not None else FakeJudge()
+    flags = EXPERIMENT_FLAGS[experiment]
 
     per_run_reports: list[SingleRunReport] = []
     all_prompt_hashes: dict[str, str] = {}
+    scored_outcomes: list[tuple[float, bool]] = []
 
     for run_idx in range(1, runs + 1):
         case_results: list[CaseMatchResult] = []
@@ -80,7 +111,15 @@ def run_evaluation(
         for case in cases:
             start = time.perf_counter()
             try:
-                output = review(case.input, llm=review_llm)
+                output = review(
+                    case.input,
+                    llm=review_llm,
+                    verify_llm=verify_llm,
+                    enable_triage=flags["enable_triage"],
+                    enable_filters=flags["enable_filters"],
+                    enable_verifier=flags["enable_verifier"],
+                    enable_scoring=flags["enable_scoring"],
+                )
                 findings = output.findings
                 all_prompt_hashes.update(output.prompt_hashes)
                 total_cost += _estimate_cost_usd(
@@ -99,6 +138,11 @@ def run_evaluation(
                 expected=case.expected,
                 judge=eval_judge,
             )
+            matched_indices = {m.finding_index for m in match_res.matches}
+            for idx, finding in enumerate(findings):
+                if finding.outcome == "post":
+                    scored_outcomes.append((finding.score, idx in matched_indices))
+
             case_results.append(match_res)
 
         metrics = compute_run_metrics(
@@ -115,11 +159,13 @@ def run_evaluation(
         )
 
     summary = aggregate_runs([r.metrics for r in per_run_reports])
+    calibration = build_calibration_table(scored_outcomes)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     report = EvalReport(
         timestamp=timestamp,
         git_commit=_current_git_commit(),
         set_name=set_name,
+        experiment=experiment,
         runs_requested=runs,
         models={
             "review": get_review_model(),
@@ -128,13 +174,14 @@ def run_evaluation(
         },
         prompt_hashes=all_prompt_hashes,
         summary=summary,
+        calibration=calibration,
         per_run=per_run_reports,
     )
 
     out_path: Path | None = None
     if results_dir is not None:
         results_dir.mkdir(parents=True, exist_ok=True)
-        out_path = results_dir / f"{timestamp}.json"
+        out_path = results_dir / f"{timestamp}_{experiment}.json"
         out_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
     return report, out_path
@@ -143,8 +190,14 @@ def run_evaluation(
 def format_report_summary(report: EvalReport) -> str:
     s = report.summary
     lines = [
-        f"Eval set: {report.set_name} | runs: {report.runs_requested} | commit: {report.git_commit}",
-        f"Precision:         {s.precision.min:.3f} .. {s.precision.max:.3f} (mean {s.precision.mean:.3f})",
+        (
+            f"Eval set: {report.set_name} | experiment: {report.experiment} "
+            f"| runs: {report.runs_requested} | commit: {report.git_commit}"
+        ),
+        (
+            f"Precision:         {s.precision.min:.3f} .. {s.precision.max:.3f} "
+            f"(mean {s.precision.mean:.3f})"
+        ),
         f"Recall:            {s.recall.min:.3f} .. {s.recall.max:.3f} (mean {s.recall.mean:.3f})",
         f"F0.5:              {s.f05.min:.3f} .. {s.f05.max:.3f} (mean {s.f05.mean:.3f})",
         f"Comments/PR:       {s.comments_per_pr.min:.2f} .. {s.comments_per_pr.max:.2f}",
@@ -155,9 +208,39 @@ def format_report_summary(report: EvalReport) -> str:
     return "\n".join(lines)
 
 
+def format_ablation_table(reports: list[EvalReport]) -> str:
+    header = (
+        "| ID | Precision (min..max) | Recall (min..max) | F0.5 (min..max) "
+        "| Comments/clean PR | Cost/PR |"
+    )
+    sep = "|---|---|---|---|---|---|"
+    rows = [header, sep]
+    for r in reports:
+        s = r.summary
+        rows.append(
+            f"| {r.experiment} | {s.precision.min:.3f}..{s.precision.max:.3f} "
+            f"| {s.recall.min:.3f}..{s.recall.max:.3f} "
+            f"| {s.f05.min:.3f}..{s.f05.max:.3f} "
+            f"| {s.comments_per_clean_pr.min:.2f}..{s.comments_per_clean_pr.max:.2f} "
+            f"| ${s.cost_per_pr.mean:.4f} |"
+        )
+    return "\n".join(rows)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run PR review evaluation harness.")
     parser.add_argument("--set", dest="set_name", default="dev", help="Eval set name (e.g. dev)")
+    parser.add_argument(
+        "--experiment",
+        choices=["E0", "E1", "E2"],
+        default="E2",
+        help="Pipeline configuration to evaluate (E0, E1, or E2)",
+    )
+    parser.add_argument(
+        "--ablation",
+        action="store_true",
+        help="Run E0, E1, and E2 sequentially and print a Markdown ablation table",
+    )
     parser.add_argument(
         "--cases-dir",
         type=Path,
@@ -198,17 +281,25 @@ def main(argv: list[str] | None = None) -> int:
         llm = OpenAICompatibleLLM.from_env()
         judge = LLMJudge(llm=llm)
 
-    report, out_path = run_evaluation(
-        cases,
-        set_name=args.set_name,
-        runs=args.runs,
-        llm=llm,
-        judge=judge,
-        results_dir=args.results_dir,
-    )
-    print(format_report_summary(report))
-    if out_path is not None:
-        print(f"Saved result: {out_path}")
+    experiments: list[ExperimentID] = ["E0", "E1", "E2"] if args.ablation else [args.experiment]
+    reports: list[EvalReport] = []
+    for exp in experiments:
+        report, out_path = run_evaluation(
+            cases,
+            set_name=args.set_name,
+            experiment=exp,
+            runs=args.runs,
+            llm=llm,
+            judge=judge,
+            results_dir=args.results_dir,
+        )
+        reports.append(report)
+        print(format_report_summary(report))
+        if out_path is not None:
+            print(f"Saved result: {out_path}")
+
+    if args.ablation:
+        print("\n" + format_ablation_table(reports))
     return 0
 
 

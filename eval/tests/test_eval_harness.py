@@ -8,7 +8,11 @@ from eval.harness.judge import FakeJudge, LLMJudge
 from eval.harness.matcher import line_ranges_within, match_findings
 from eval.harness.metrics import aggregate_runs, compute_run_metrics
 from eval.harness.models import CaseMeta, EvalCase, ExpectedIssue, load_cases
-from eval.harness.runner import format_report_summary, run_evaluation
+from eval.harness.runner import (
+    format_ablation_table,
+    format_report_summary,
+    run_evaluation,
+)
 from eval.tools.fetch_case import build_case_bundle, write_case_dir
 
 
@@ -206,6 +210,9 @@ def test_end_to_end_runner_and_fetch_case_bundle(tmp_path: Path) -> None:
     saved = json.loads(out_path.read_text(encoding="utf-8"))
     assert saved["set_name"] == "synthetic"
     assert len(saved["per_run"]) == 3
+
+    table = format_ablation_table([report])
+    assert "| E2 |" in table
 
 
 def test_load_cases_handles_empty_dir(tmp_path: Path) -> None:

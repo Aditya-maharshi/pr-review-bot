@@ -46,7 +46,14 @@ def test_e0_parses_valid_findings_from_fake_llm() -> None:
         }
     )
     fake_llm = FakeLLM(responses=[payload])
-    output = review(_make_input(), llm=fake_llm)
+    output = review(
+        _make_input(),
+        llm=fake_llm,
+        enable_triage=False,
+        enable_filters=False,
+        enable_verifier=False,
+        enable_scoring=False,
+    )
 
     assert len(output.findings) == 1
     finding = output.findings[0]

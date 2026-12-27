@@ -5,14 +5,19 @@ from pydantic import BaseModel, Field, ValidationError
 
 from analyzer.contracts import (
     Category,
+    DiffFile,
     Finding,
     ReviewInput,
     ReviewOutput,
     Severity,
+    SkippedFile,
     Usage,
 )
+from analyzer.filters import apply_anchor_and_scope, deduplicate_findings, triage_files
 from analyzer.llm import FakeLLM, LLMClient, get_review_model
 from analyzer.prompts import load_prompt
+from analyzer.scoring import score_and_cap
+from analyzer.verifier import verify_findings
 
 
 class AllReviewersFailedError(RuntimeError):
@@ -48,8 +53,12 @@ def fingerprint_finding(category: str, path: str, anchor_text: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def format_diff_only_prompt(review_input: ReviewInput) -> str:
+def format_diff_only_prompt(
+    review_input: ReviewInput,
+    files: list[DiffFile] | None = None,
+) -> str:
     """Format PR title, body, and diffs inside explicit untrusted-data delimiters."""
+    active_files = files if files is not None else review_input.files
     parts = [
         "<pr_data>",
         f"repo: {review_input.repo}",
@@ -60,7 +69,7 @@ def format_diff_only_prompt(review_input: ReviewInput) -> str:
         "",
         "files:",
     ]
-    for f in review_input.files:
+    for f in active_files:
         parts.append(f"--- file: {f.path} (status: {f.status}) ---")
         parts.append(f.patch)
     parts.append("</pr_data>")
@@ -166,10 +175,34 @@ def _run_single_reviewer(
     return []
 
 
-def review(review_input: ReviewInput, llm: LLMClient | None = None) -> ReviewOutput:
-    """Single entrypoint for production and evaluation review runs (E0 baseline)."""
+def review(
+    review_input: ReviewInput,
+    llm: LLMClient | None = None,
+    *,
+    verify_llm: LLMClient | None = None,
+    enable_triage: bool = True,
+    enable_filters: bool = True,
+    enable_verifier: bool = True,
+    enable_scoring: bool = True,
+) -> ReviewOutput:
+    """Single entrypoint for production and evaluation review runs."""
     client: LLMClient = llm if llm is not None else FakeLLM()
+    verifier_client: LLMClient = verify_llm if verify_llm is not None else client
     model = get_review_model()
+
+    if enable_triage:
+        active_files, skipped_files = triage_files(review_input.files)
+    else:
+        active_files = list(review_input.files)
+        skipped_files = []
+
+    if not active_files:
+        return ReviewOutput(
+            findings=[],
+            skipped_files=skipped_files,
+            usage=Usage(),
+            prompt_hashes={},
+        )
 
     reviewers = review_input.config.reviewers or ["general"]
     usage = Usage()
@@ -177,7 +210,7 @@ def review(review_input: ReviewInput, llm: LLMClient | None = None) -> ReviewOut
     all_findings: list[Finding] = []
     succeeded = 0
 
-    user_prompt = format_diff_only_prompt(review_input)
+    user_prompt = format_diff_only_prompt(review_input, files=active_files)
 
     for reviewer_name in reviewers:
         try:
@@ -206,9 +239,40 @@ def review(review_input: ReviewInput, llm: LLMClient | None = None) -> ReviewOut
     if succeeded == 0 and usage.failures:
         raise AllReviewersFailedError(usage.failures)
 
+    if enable_filters:
+        all_findings = apply_anchor_and_scope(all_findings, active_files)
+        all_findings = deduplicate_findings(all_findings)
+
+    if enable_verifier:
+        all_findings = verify_findings(
+            all_findings,
+            active_files,
+            client=verifier_client,
+            usage=usage,
+            prompt_hashes=prompt_hashes,
+        )
+
+    if enable_scoring:
+        all_findings = score_and_cap(
+            all_findings,
+            threshold=review_input.config.threshold,
+            max_comments=review_input.config.max_comments,
+        )
+
     return ReviewOutput(
         findings=all_findings,
-        skipped_files=[],
+        skipped_files=skipped_files if isinstance(skipped_files, list) else list(skipped_files),
         usage=usage,
         prompt_hashes=prompt_hashes,
     )
+
+
+__all__ = [
+    "AllReviewersFailedError",
+    "CandidateFinding",
+    "ReviewerPayload",
+    "SkippedFile",
+    "fingerprint_finding",
+    "format_diff_only_prompt",
+    "review",
+]

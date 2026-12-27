@@ -18,9 +18,11 @@ from analyzer.contracts import (
 )
 from analyzer.llm import Embedder, FakeEmbedder, FakeLLM, LLMClient, LLMResponse
 from analyzer.pipeline import AllReviewersFailedError, review
+from analyzer.scoring import CalibrationBand, build_calibration_table, confidence_label
 
 __all__ = [
     "AllReviewersFailedError",
+    "CalibrationBand",
     "Category",
     "ContextKind",
     "ContextSnippet",
@@ -42,5 +44,7 @@ __all__ = [
     "SkippedFile",
     "Usage",
     "Verdict",
+    "build_calibration_table",
+    "confidence_label",
     "review",
 ]
