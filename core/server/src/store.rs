@@ -1,4 +1,6 @@
-use crate::api_types::{JobStatus, RepoSummary};
+use crate::api_types::{
+    FeedbackVerdict, JobDetail, JobStatus, JobSummary, RepoSummary, StoredFindingView,
+};
 use crate::contracts::{Finding, Usage};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -18,6 +20,10 @@ pub enum StoreError {
     Db(String),
     #[error("lease lost for job {0}")]
     LeaseLost(Uuid),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +99,42 @@ pub trait JobStore: Send + Sync {
         &'a self,
         completion: JobCompletion<'a>,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
+
+    fn list_jobs<'a>(
+        &'a self,
+        repo_filter: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<JobSummary>, StoreError>>;
+
+    fn get_job_detail(&self, job_id: Uuid) -> BoxFuture<'_, Result<Option<JobDetail>, StoreError>>;
+
+    fn rerun_failed_job(&self, job_id: Uuid) -> BoxFuture<'_, Result<(), StoreError>>;
+
+    fn record_feedback<'a>(
+        &'a self,
+        finding_id: Uuid,
+        verdict: FeedbackVerdict,
+        note: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Uuid, StoreError>>;
+}
+
+fn parse_status(raw: &str) -> JobStatus {
+    match raw {
+        "queued" => JobStatus::Queued,
+        "running" => JobStatus::Running,
+        "posted" => JobStatus::Posted,
+        "no_findings" => JobStatus::NoFindings,
+        "superseded" => JobStatus::Superseded,
+        "skipped" => JobStatus::Skipped,
+        _ => JobStatus::Failed,
+    }
+}
+
+fn verdict_as_str(v: &FeedbackVerdict) -> &'static str {
+    match v {
+        FeedbackVerdict::Correct => "correct",
+        FeedbackVerdict::Wrong => "wrong",
+        FeedbackVerdict::NotUseful => "not_useful",
+    }
 }
 
 fn status_as_str(status: &JobStatus) -> &'static str {
@@ -432,6 +474,214 @@ impl JobStore for PostgresStore {
             Ok(())
         })
     }
+
+    fn list_jobs<'a>(
+        &'a self,
+        repo_filter: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<JobSummary>, StoreError>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT j.id, r.full_name, j.pr_number, j.head_sha, j.status, \
+                        j.input_tokens, j.output_tokens, j.created_at, \
+                        COALESCE(SUM(CASE WHEN f.posted THEN 1 ELSE 0 END), 0) AS posted_cnt, \
+                        COALESCE(SUM(CASE WHEN f.outcome = 'dropped' THEN 1 ELSE 0 END), 0) AS dropped_cnt \
+                 FROM review_jobs j \
+                 JOIN repositories r ON r.id = j.repo_id \
+                 LEFT JOIN findings f ON f.job_id = j.id \
+                 WHERE ($1::text IS NULL OR r.full_name = $1) \
+                 GROUP BY j.id, r.full_name \
+                 ORDER BY j.created_at DESC \
+                 LIMIT 100",
+            )
+            .bind(repo_filter)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let status_str: String = row
+                    .try_get("status")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let in_tok: i64 = row
+                    .try_get("input_tokens")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let out_tok: i64 = row
+                    .try_get("output_tokens")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let posted: i64 = row
+                    .try_get("posted_cnt")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let dropped: i64 = row
+                    .try_get("dropped_cnt")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                out.push(JobSummary {
+                    id: row.try_get("id").map_err(|e| StoreError::Db(e.to_string()))?,
+                    repo: row
+                        .try_get("full_name")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    pr_number: row
+                        .try_get("pr_number")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    head_sha: row
+                        .try_get("head_sha")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    status: parse_status(&status_str),
+                    posted: posted.max(0) as u32,
+                    dropped: dropped.max(0) as u32,
+                    cost: (in_tok.max(0) as f64 * 0.000001) + (out_tok.max(0) as f64 * 0.000003),
+                    created_at: row
+                        .try_get("created_at")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_job_detail(&self, job_id: Uuid) -> BoxFuture<'_, Result<Option<JobDetail>, StoreError>> {
+        Box::pin(async move {
+            let job_row = sqlx::query(
+                "SELECT j.id, r.full_name, j.pr_number, j.head_sha, j.status, \
+                        j.input_tokens, j.output_tokens, j.created_at \
+                 FROM review_jobs j \
+                 JOIN repositories r ON r.id = j.repo_id \
+                 WHERE j.id = $1",
+            )
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+
+            let Some(row) = job_row else {
+                return Ok(None);
+            };
+
+            let f_rows = sqlx::query(
+                "SELECT id, body, posted FROM findings WHERE job_id = $1 ORDER BY score DESC",
+            )
+            .bind(job_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+
+            let mut findings = Vec::with_capacity(f_rows.len());
+            let mut posted_cnt = 0u32;
+            let mut dropped_cnt = 0u32;
+            for fr in f_rows {
+                let id: Uuid = fr.try_get("id").map_err(|e| StoreError::Db(e.to_string()))?;
+                let posted: bool = fr
+                    .try_get("posted")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let body_val: Value = fr
+                    .try_get("body")
+                    .map_err(|e| StoreError::Db(e.to_string()))?;
+                let finding: Finding =
+                    serde_json::from_value(body_val).map_err(|e| StoreError::Db(e.to_string()))?;
+                if posted {
+                    posted_cnt += 1;
+                }
+                if finding.outcome == crate::contracts::Outcome::Dropped {
+                    dropped_cnt += 1;
+                }
+                findings.push(StoredFindingView {
+                    id,
+                    posted,
+                    finding,
+                });
+            }
+
+            let status_str: String = row
+                .try_get("status")
+                .map_err(|e| StoreError::Db(e.to_string()))?;
+            let in_tok: i64 = row
+                .try_get("input_tokens")
+                .map_err(|e| StoreError::Db(e.to_string()))?;
+            let out_tok: i64 = row
+                .try_get("output_tokens")
+                .map_err(|e| StoreError::Db(e.to_string()))?;
+
+            Ok(Some(JobDetail {
+                job: JobSummary {
+                    id: row.try_get("id").map_err(|e| StoreError::Db(e.to_string()))?,
+                    repo: row
+                        .try_get("full_name")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    pr_number: row
+                        .try_get("pr_number")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    head_sha: row
+                        .try_get("head_sha")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                    status: parse_status(&status_str),
+                    posted: posted_cnt,
+                    dropped: dropped_cnt,
+                    cost: (in_tok.max(0) as f64 * 0.000001) + (out_tok.max(0) as f64 * 0.000003),
+                    created_at: row
+                        .try_get("created_at")
+                        .map_err(|e| StoreError::Db(e.to_string()))?,
+                },
+                findings,
+            }))
+        })
+    }
+
+    fn rerun_failed_job(&self, job_id: Uuid) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let row = sqlx::query("SELECT status FROM review_jobs WHERE id = $1")
+                .bind(job_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| StoreError::Db(e.to_string()))?;
+
+            let Some(r) = row else {
+                return Err(StoreError::NotFound(format!("job {job_id}")));
+            };
+            let status: String = r.try_get("status").map_err(|e| StoreError::Db(e.to_string()))?;
+            if status != "failed" {
+                return Err(StoreError::Conflict(format!(
+                    "job {job_id} has status '{status}', only 'failed' jobs can be rerun"
+                )));
+            }
+
+            sqlx::query(
+                "UPDATE review_jobs SET status = 'queued', error = NULL, lease_until = NULL \
+                 WHERE id = $1 AND status = 'failed'",
+            )
+            .bind(job_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    fn record_feedback<'a>(
+        &'a self,
+        finding_id: Uuid,
+        verdict: FeedbackVerdict,
+        note: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Uuid, StoreError>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "INSERT INTO feedback (finding_id, verdict, note) VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind(finding_id)
+            .bind(verdict_as_str(&verdict))
+            .bind(note)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+            row.try_get("id").map_err(|e| StoreError::Db(e.to_string()))
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InMemoryFindingRow {
+    pub id: Uuid,
+    pub finding: Finding,
+    pub posted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -447,7 +697,8 @@ pub struct InMemoryJobRow {
     pub lease_until: Option<DateTime<Utc>>,
     pub review_id: Option<i64>,
     pub error: Option<String>,
-    pub findings: Vec<StoredFindingRecord>,
+    pub created_at: DateTime<Utc>,
+    pub findings: Vec<InMemoryFindingRow>,
 }
 
 #[derive(Debug, Default)]
@@ -455,6 +706,7 @@ struct InMemoryState {
     deliveries: HashSet<String>,
     repos: HashMap<i64, RepoSummary>,
     jobs: Vec<InMemoryJobRow>,
+    feedback: Vec<(Uuid, Uuid, FeedbackVerdict, Option<String>)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -586,6 +838,7 @@ impl JobStore for InMemoryStore {
                 lease_until: None,
                 review_id: None,
                 error: None,
+                created_at: Utc::now(),
                 findings: vec![],
             });
             Ok(EnqueueOutcome::Enqueued(id))
@@ -683,8 +936,151 @@ impl JobStore for InMemoryStore {
             job.review_id = review_id;
             job.lease_until = None;
             job.error = err_owned;
-            job.findings = findings_owned;
+            job.findings = findings_owned
+                .into_iter()
+                .map(|r| InMemoryFindingRow {
+                    id: Uuid::new_v4(),
+                    finding: r.finding,
+                    posted: r.posted,
+                })
+                .collect();
             Ok(())
+        })
+    }
+
+    fn list_jobs<'a>(
+        &'a self,
+        repo_filter: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<JobSummary>, StoreError>> {
+        let filter = repo_filter.map(str::to_string);
+        Box::pin(async move {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| StoreError::Db("mutex poisoned".to_string()))?;
+            let mut out = Vec::new();
+            for j in guard.jobs.iter().rev() {
+                let repo_name = guard
+                    .repos
+                    .get(&j.repo_id)
+                    .map(|r| r.full_name.clone())
+                    .unwrap_or_default();
+                if let Some(ref f) = filter {
+                    if &repo_name != f {
+                        continue;
+                    }
+                }
+                let posted = j.findings.iter().filter(|f| f.posted).count() as u32;
+                let dropped = j
+                    .findings
+                    .iter()
+                    .filter(|f| f.finding.outcome == crate::contracts::Outcome::Dropped)
+                    .count() as u32;
+                out.push(JobSummary {
+                    id: j.id,
+                    repo: repo_name,
+                    pr_number: j.pr_number,
+                    head_sha: j.head_sha.clone(),
+                    status: j.status.clone(),
+                    posted,
+                    dropped,
+                    cost: 0.0,
+                    created_at: j.created_at,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_job_detail(&self, job_id: Uuid) -> BoxFuture<'_, Result<Option<JobDetail>, StoreError>> {
+        Box::pin(async move {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| StoreError::Db("mutex poisoned".to_string()))?;
+            let Some(j) = guard.jobs.iter().find(|j| j.id == job_id) else {
+                return Ok(None);
+            };
+            let repo_name = guard
+                .repos
+                .get(&j.repo_id)
+                .map(|r| r.full_name.clone())
+                .unwrap_or_default();
+            let posted = j.findings.iter().filter(|f| f.posted).count() as u32;
+            let dropped = j
+                .findings
+                .iter()
+                .filter(|f| f.finding.outcome == crate::contracts::Outcome::Dropped)
+                .count() as u32;
+            let findings = j
+                .findings
+                .iter()
+                .map(|f| StoredFindingView {
+                    id: f.id,
+                    posted: f.posted,
+                    finding: f.finding.clone(),
+                })
+                .collect();
+            Ok(Some(JobDetail {
+                job: JobSummary {
+                    id: j.id,
+                    repo: repo_name,
+                    pr_number: j.pr_number,
+                    head_sha: j.head_sha.clone(),
+                    status: j.status.clone(),
+                    posted,
+                    dropped,
+                    cost: 0.0,
+                    created_at: j.created_at,
+                },
+                findings,
+            }))
+        })
+    }
+
+    fn rerun_failed_job(&self, job_id: Uuid) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| StoreError::Db("mutex poisoned".to_string()))?;
+            let Some(j) = guard.jobs.iter_mut().find(|j| j.id == job_id) else {
+                return Err(StoreError::NotFound(format!("job {job_id}")));
+            };
+            if j.status != JobStatus::Failed {
+                return Err(StoreError::Conflict(format!(
+                    "job {job_id} is not failed"
+                )));
+            }
+            j.status = JobStatus::Queued;
+            j.error = None;
+            j.lease_until = None;
+            Ok(())
+        })
+    }
+
+    fn record_feedback<'a>(
+        &'a self,
+        finding_id: Uuid,
+        verdict: FeedbackVerdict,
+        note: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Uuid, StoreError>> {
+        let note_owned = note.map(str::to_string);
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| StoreError::Db("mutex poisoned".to_string()))?;
+            let exists = guard
+                .jobs
+                .iter()
+                .any(|j| j.findings.iter().any(|f| f.id == finding_id));
+            if !exists {
+                return Err(StoreError::NotFound(format!("finding {finding_id}")));
+            }
+            let id = Uuid::new_v4();
+            guard.feedback.push((id, finding_id, verdict, note_owned));
+            Ok(id)
         })
     }
 }

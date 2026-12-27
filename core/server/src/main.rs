@@ -6,6 +6,10 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use server::{
     analyzer_client::{AnalyzerClient, HttpAnalyzerClient},
+    api::{
+        get_eval_results, get_job_by_id, get_jobs, get_repos, post_finding_feedback,
+        post_rerun_job, ApiState,
+    },
     embed::{EmbedClient, FakeEmbedClient, HttpEmbedClient},
     github::{GitHubClient, RealGitHubClient},
     index_store::InMemoryIndexStore,
@@ -56,11 +60,24 @@ enum Command {
     },
 }
 
-fn build_router(webhook_state: WebhookState) -> Router {
+fn build_router(webhook_state: WebhookState, api_state: ApiState) -> Router {
+    let webhook_routes = Router::new()
+        .route("/webhooks/github", post(handle_github_webhook))
+        .with_state(webhook_state);
+
+    let api_routes = Router::new()
+        .route("/api/repos", get(get_repos))
+        .route("/api/jobs", get(get_jobs))
+        .route("/api/jobs/{id}", get(get_job_by_id))
+        .route("/api/jobs/{id}/rerun", post(post_rerun_job))
+        .route("/api/findings/{id}/feedback", post(post_finding_feedback))
+        .route("/api/eval-results", get(get_eval_results))
+        .with_state(api_state);
+
     Router::new()
         .route("/health", get(health))
-        .route("/webhooks/github", post(handle_github_webhook))
-        .with_state(webhook_state)
+        .merge(webhook_routes)
+        .merge(api_routes)
 }
 
 async fn health() -> Json<Value> {
@@ -103,10 +120,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Api { bind } => {
             let store = connect_store().await?;
             let webhook_secret = env::var("GITHUB_WEBHOOK_SECRET").unwrap_or_default();
-            let router = build_router(WebhookState {
-                store,
-                webhook_secret,
-            });
+            let admin_token = env::var("ADMIN_TOKEN").unwrap_or_default();
+            let eval_results_dir = env::var("EVAL_RESULTS_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("eval/results"));
+            let router = build_router(
+                WebhookState {
+                    store: store.clone(),
+                    webhook_secret,
+                },
+                ApiState {
+                    store,
+                    admin_token,
+                    eval_results_dir,
+                },
+            );
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(%bind, "core api listening");
             axum::serve(listener, router).await?;

@@ -46,9 +46,17 @@ pub struct JobSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredFindingView {
+    pub id: Uuid,
+    pub posted: bool,
+    #[serde(flatten)]
+    pub finding: Finding,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobDetail {
     pub job: JobSummary,
-    pub findings: Vec<Finding>,
+    pub findings: Vec<StoredFindingView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

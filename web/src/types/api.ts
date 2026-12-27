@@ -53,7 +53,9 @@ export interface JobSummary {
   created_at: string;
 }
 
-export interface Finding {
+export interface StoredFindingView {
+  id: string;
+  posted: boolean;
   reviewer: string;
   category: Category;
   severity: Severity;
@@ -74,10 +76,32 @@ export interface Finding {
 
 export interface JobDetail {
   job: JobSummary;
-  findings: Finding[];
+  findings: StoredFindingView[];
 }
 
 export interface FeedbackRequest {
   verdict: FeedbackVerdict;
   note?: string;
+}
+
+export interface MetricRange {
+  min: number;
+  max: number;
+  mean: number;
+}
+
+export interface EvalReportSummary {
+  timestamp: string;
+  git_commit: string;
+  set_name: string;
+  experiment?: string;
+  runs_requested: number;
+  summary: {
+    precision: MetricRange;
+    recall: MetricRange;
+    f05: MetricRange;
+    comments_per_pr: MetricRange;
+    comments_per_clean_pr: MetricRange;
+    cost_per_pr: MetricRange;
+  };
 }

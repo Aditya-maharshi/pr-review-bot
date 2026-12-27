@@ -16,5 +16,50 @@ services:
       timeout: 5s
       retries: 10
 
+  analyzer:
+    profiles: ["full"]
+    build: ./analyzer
+    env_file: .env
+    ports:
+      - "8001:8001"
+
+  core-api:
+    profiles: ["full"]
+    build: ./core
+    command: ["api", "--bind", "0.0.0.0:8080"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://prr:prr@postgres:5432/prr
+      ANALYZER_URL: http://analyzer:8001
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      analyzer:
+        condition: service_started
+
+  core-worker:
+    profiles: ["full"]
+    build: ./core
+    command: ["worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://prr:prr@postgres:5432/prr
+      ANALYZER_URL: http://analyzer:8001
+    depends_on:
+      postgres:
+        condition: service_healthy
+      analyzer:
+        condition: service_started
+
+  web:
+    profiles: ["full"]
+    build: ./web
+    ports:
+      - "3000:80"
+    depends_on:
+      - core-api
+
 volumes:
   pgdata:

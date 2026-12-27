@@ -1,4 +1,5 @@
 pub mod analyzer_client;
+pub mod api;
 pub mod api_types;
 pub mod contracts;
 pub mod embed;
